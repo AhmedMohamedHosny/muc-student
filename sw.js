@@ -1,4 +1,4 @@
-const CACHE_NAME = "muc-student-offline-v49";
+const CACHE_NAME = "muc-student-offline-v50";
 
 const CORE_ASSETS = [
     "./",
