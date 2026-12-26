@@ -186,6 +186,33 @@ background: #FDF2F3;
     pointer-events: none;
 }
 
+.icon-warning {
+    background: radial-gradient(circle, #FFFBEB 0%, #FDE68A 100%);
+    box-shadow: 0 10px 25px rgba(245, 158, 11, 0.35);
+    animation: mucCircleScale 0.45s cubic-bezier(0.34, 1.56, 0.64, 1) forwards;
+}
+
+.icon-warning::after {
+    content: "";
+    position: absolute;
+    inset: -4px;
+    border-radius: 50%;
+    border: 3px solid #F59E0B;
+    animation: mucRippleRing 1.2s ease-out 0.1s infinite;
+    pointer-events: none;
+}
+
+@keyframes pendingBannerPulse {
+    0%, 100% { box-shadow: 0 0 0 0 rgba(245, 158, 11, 0.55); }
+    50% { box-shadow: 0 0 0 8px rgba(245, 158, 11, 0); }
+}
+
+#pending-banner {
+    background: #FFFBEB !important;
+    border: 2px solid #F59E0B !important;
+    animation: pendingBannerPulse 2s infinite;
+}
+
 .muc-svg-ring {
     stroke-dasharray: 260;
     stroke-dashoffset: 260;
@@ -558,7 +585,7 @@ background: #FDF2F3;
     </div>
     <!-- فحص بصمة الجهاز والاتصال المباشر بقاعدة البيانات -->
     <script type="module">
-import { recordStudentAttendance, queueOfflineAttendance, syncPendingAttendance, getPendingCount, checkPinLectureMatch, isValidPinChecksum, decodePinMetadata, verifyPinOnServerFast, getCoursePinIndex, ensureStudentAuth, verifyStudentSectionAndTA, doSectionGroupsMatch } from "./firebase.js";
+import { recordStudentAttendance, queueOfflineAttendance, syncPendingAttendance, getPendingCount, checkPinLectureMatch, isValidPinChecksum, decodePinMetadata, verifyPinOnServerFast, getCoursePinIndex, ensureStudentAuth, verifyStudentSectionAndTA, doSectionGroupsMatch, reconcileIDBWithLocalQueue } from "./firebase.js";
 async function safeOpenErrorsGuide() {
     try {
         const mod = await import("./errors-guide.js");
@@ -1572,51 +1599,49 @@ let html5QrScanner = null;
         });
 
 // 🔊 محرك المؤثرات الصوتية الذكي للنجاح والفشل (Web Audio API - يعمل 100% أوفلاين بدون ملفات)
-        function playFeedbackSound(isSuccess) {
+        function playFeedbackSound(mode) {
             try {
+                const state = mode === true ? "success" : (mode === false ? "error" : mode);
                 if (navigator.vibrate) {
-                    navigator.vibrate(isSuccess ? [70] : [130, 60, 130]);
+                    navigator.vibrate(state === "success" ? [70] : (state === "warning" ? [100, 80, 100] : [130, 60, 130]));
                 }
                 const AudioCtx = window.AudioContext || window.webkitAudioContext;
                 if (!AudioCtx) return;
                 const ctx = new AudioCtx();
                 const now = ctx.currentTime;
 
-                if (isSuccess) {
-                    // نغمة نجاح ثلاثية مبهجة ونقية (C5 -> E5 -> C6)
-                    const notes = [523.25, 659.25, 1046.50];
-                    notes.forEach((freq, idx) => {
-                        const osc = ctx.createOscillator();
-                        const gain = ctx.createGain();
+                if (state === "success") {
+                    [523.25, 659.25, 1046.50].forEach((freq, idx) => {
+                        const osc = ctx.createOscillator(), gain = ctx.createGain();
                         osc.type = "sine";
                         osc.frequency.setValueAtTime(freq, now + idx * 0.09);
-
                         gain.gain.setValueAtTime(0.001, now + idx * 0.09);
                         gain.gain.exponentialRampToValueAtTime(0.22, now + idx * 0.09 + 0.02);
                         gain.gain.exponentialRampToValueAtTime(0.001, now + idx * 0.09 + 0.38);
-
-                        osc.connect(gain);
-                        gain.connect(ctx.destination);
-                        osc.start(now + idx * 0.09);
-                        osc.stop(now + idx * 0.09 + 0.4);
+                        osc.connect(gain); gain.connect(ctx.destination);
+                        osc.start(now + idx * 0.09); osc.stop(now + idx * 0.09 + 0.4);
+                    });
+                } else if (state === "warning") {
+                    [440.00, 440.00].forEach((freq, idx) => {
+                        const osc = ctx.createOscillator(), gain = ctx.createGain();
+                        osc.type = "sine";
+                        osc.frequency.setValueAtTime(freq, now + idx * 0.22);
+                        gain.gain.setValueAtTime(0.001, now + idx * 0.22);
+                        gain.gain.exponentialRampToValueAtTime(0.24, now + idx * 0.22 + 0.02);
+                        gain.gain.exponentialRampToValueAtTime(0.001, now + idx * 0.22 + 0.18);
+                        osc.connect(gain); gain.connect(ctx.destination);
+                        osc.start(now + idx * 0.22); osc.stop(now + idx * 0.22 + 0.2);
                     });
                 } else {
-                    // نغمة خطأ وتنبيه مزدوجة واضحة (F3 -> C3)
-                    const errNotes = [196.00, 146.83];
-                    errNotes.forEach((freq, idx) => {
-                        const osc = ctx.createOscillator();
-                        const gain = ctx.createGain();
+                    [196.00, 146.83].forEach((freq, idx) => {
+                        const osc = ctx.createOscillator(), gain = ctx.createGain();
                         osc.type = "triangle";
                         osc.frequency.setValueAtTime(freq, now + idx * 0.16);
-
                         gain.gain.setValueAtTime(0.001, now + idx * 0.16);
                         gain.gain.exponentialRampToValueAtTime(0.28, now + idx * 0.16 + 0.02);
                         gain.gain.exponentialRampToValueAtTime(0.001, now + idx * 0.16 + 0.22);
-
-                        osc.connect(gain);
-                        gain.connect(ctx.destination);
-                        osc.start(now + idx * 0.16);
-                        osc.stop(now + idx * 0.16 + 0.24);
+                        osc.connect(gain); gain.connect(ctx.destination);
+                        osc.start(now + idx * 0.16); osc.stop(now + idx * 0.16 + 0.24);
                     });
                 }
             } catch (e) {}
@@ -1686,10 +1711,18 @@ if (navigator.onLine) {
                     const isAlreadySynced = getPendingCount() === 0;
                     if (isAlreadySynced) {
                         showResult(true, "Attendance Confirmed Successfully!", "Your attendance has been uploaded and registered on the server.");
-                        document.getElementById("rcpt-status").innerText = "Present ✔";
+                        const okSt = document.getElementById("rcpt-status");
+            okSt.innerText = "Present ✔";
+            okSt.style.color = "var(--success)";
                     } else {
-                        showResult(true, "Attendance Saved Offline!", "Saved locally on your phone. It will upload automatically once internet is available.");
-                        document.getElementById("rcpt-status").innerText = "Saved Offline ⏳ (Pending Sync)";
+                        showResult(
+                            "warning",
+                            "⏳ تم الحفظ مؤقتاً — حضورك لسه موصلش للدكتور!",
+                            "⚠️ تنبيه مهم جداً:\n1. لا تمسح بيانات المتصفح.\n2. أول ما تخرج من المدرج ويمسك تليفونك نت، افتح التطبيق واضغط (Sync Attendance Now).\n3. حضورك مش بيتأكد في الكشف إلا بعد ظهور علامة الصح الخضراء ✔."
+                        );
+                        const stEl = document.getElementById("rcpt-status");
+                        stEl.innerText = "معلق أوفلاين ⏳ (مطلوب الرفع بالإنترنت)";
+                        stEl.style.color = "#D97706";
                     }
 
                     document.getElementById("rcpt-name").innerText = getSavedStudentName(sid) || studentRealName;
@@ -1918,7 +1951,11 @@ if (isOffline) {
 }
         }
 
-function showResult(isSuccess, title, msg, canRetry = !isSuccess) {
+let _doneLockTimer = null;
+        function showResult(mode, title, msg, canRetry = null) {
+            const state = mode === true ? "success" : (mode === false ? "error" : mode);
+            if (canRetry === null) canRetry = (state === "error");
+
             welcomeBar.classList.add("d-none");
             footerCreditsBar?.classList.add("d-none");
             document.getElementById("receipt-box")?.classList.add("d-none");
@@ -1928,37 +1965,68 @@ function showResult(isSuccess, title, msg, canRetry = !isSuccess) {
             inputStep.classList.add("d-none");
             resultStep.classList.remove("d-none");
             document.getElementById("btn-retry").classList.toggle("d-none", !canRetry);
-            document.getElementById("btn-errors-guide-result")?.classList.toggle("d-none", isSuccess);
+            document.getElementById("btn-errors-guide-result")?.classList.toggle("d-none", state !== "error");
 
             const icon = document.getElementById("status-icon");
             icon.className = "icon-circle";
             void icon.offsetWidth;
-            icon.className = "icon-circle " + (isSuccess ? "icon-success" : "icon-danger");
+            const cls = state === "success" ? "icon-success" : (state === "warning" ? "icon-warning" : "icon-danger");
+            icon.className = "icon-circle " + cls;
 
-            // رسم الـ SVG المتحرك للصح أو الغلط
-            if (isSuccess) {
+            if (state === "success") {
                 icon.innerHTML = `
                     <svg viewBox="0 0 88 88" fill="none" xmlns="http://www.w3.org/2000/svg">
                         <circle class="muc-svg-ring" cx="44" cy="44" r="40" stroke="#10B981" stroke-width="4.5" stroke-linecap="round"/>
                         <path class="muc-svg-check" d="M27 45.5L38.5 57L62 33" stroke="#059669" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/>
-                    </svg>
-                `;
+                    </svg>`;
+            } else if (state === "warning") {
+                icon.innerHTML = `
+                    <svg viewBox="0 0 88 88" fill="none" xmlns="http://www.w3.org/2000/svg">
+                        <circle class="muc-svg-ring" cx="44" cy="44" r="40" stroke="#F59E0B" stroke-width="4.5" stroke-linecap="round"/>
+                        <path d="M44 26V47" stroke="#D97706" stroke-width="6.5" stroke-linecap="round"/>
+                        <circle cx="44" cy="60" r="3.8" fill="#D97706"/>
+                    </svg>`;
             } else {
                 icon.innerHTML = `
                     <svg viewBox="0 0 88 88" fill="none" xmlns="http://www.w3.org/2000/svg">
                         <circle class="muc-svg-ring" cx="44" cy="44" r="40" stroke="#EF4444" stroke-width="4.5" stroke-linecap="round"/>
                         <path class="muc-svg-cross-1" d="M31 31L57 57" stroke="#DC2626" stroke-width="6" stroke-linecap="round"/>
                         <path class="muc-svg-cross-2" d="M57 31L31 57" stroke="#DC2626" stroke-width="6" stroke-linecap="round"/>
-                    </svg>
-                `;
+                    </svg>`;
             }
 
-            playFeedbackSound(isSuccess);
+            playFeedbackSound(state);
 
-const stTitleEl = document.getElementById("status-title");
+            const stTitleEl = document.getElementById("status-title");
             stTitleEl.dir = /[\u0600-\u06FF]/.test(String(title)) ? "rtl" : "ltr";
+            stTitleEl.style.color = state === "warning" ? "#B45309" : (state === "error" ? "#DC2626" : "#065F46");
             stTitleEl.innerText = title;
             setSmartBiDiText(document.getElementById("status-msg"), msg);
+
+            const doneBtn = document.getElementById("btn-done-result");
+            clearInterval(_doneLockTimer);
+            if (doneBtn) {
+                if (state === "warning") {
+                    let sec = 2;
+                    doneBtn.disabled = true;
+                    doneBtn.style.background = "#D97706";
+                    doneBtn.innerHTML = `<i class="fa-solid fa-clock"></i> <span>فهمت، هرفع الحضور لما النت ييجي (${sec})</span>`;
+                    _doneLockTimer = setInterval(() => {
+                        sec--;
+                        if (sec <= 0) {
+                            clearInterval(_doneLockTimer);
+                            doneBtn.disabled = false;
+                            doneBtn.innerHTML = `<i class="fa-solid fa-check"></i> <span>فهمت، هفتح التطبيق أول ما ألاقي نت</span>`;
+                        } else {
+                            doneBtn.innerHTML = `<i class="fa-solid fa-clock"></i> <span>فهمت، هرفع الحضور لما النت ييجي (${sec})</span>`;
+                        }
+                    }, 1000);
+                } else {
+                    doneBtn.disabled = false;
+                    doneBtn.style.background = "#10B981";
+                    doneBtn.innerHTML = `<i class="fa-solid fa-check"></i> <span>Done</span>`;
+                }
+            }
         }
 
         document.getElementById("btn-retry").addEventListener("click", async () => {
@@ -1987,7 +2055,12 @@ const stTitleEl = document.getElementById("status-title");
             const n = getPendingCount();
             document.getElementById("pending-count").innerText = n;
             document.getElementById("pending-banner").classList.toggle("d-none", n === 0);
+            if ("setAppBadge" in navigator) {
+                if (n > 0) navigator.setAppBadge(n).catch(() => {});
+                else if ("clearAppBadge" in navigator) navigator.clearAppBadge().catch(() => {});
+            }
         }
+        reconcileIDBWithLocalQueue().then(() => refreshPendingBanner());
 
 // عرض نفس شاشة الإيصال الخضراء والصوت لطالب الأوفلاين فور رفع وتأكيد حضوره على السيرفر
         function showSyncedAttendanceConfirmation(receipts) {
@@ -2271,7 +2344,11 @@ let pinCheck = null;
                 });
 
                 refreshPendingBanner();
-                showResult(true, "Saved Offline!", "PIN verified and saved on your phone. It will sync automatically once the lecture is uploaded.");
+                showResult(
+                    "warning",
+                    "⏳ تم الحفظ مؤقتاً — حضورك لسه موصلش للدكتور!",
+                    "⚠️ تنبيه مهم جداً:\n1. لا تمسح بيانات المتصفح.\n2. أول ما تخرج من المدرج ويمسك تليفونك نت، افتح التطبيق واضغط (Sync Attendance Now).\n3. حضورك مش بيتأكد في الكشف إلا بعد ظهور علامة الصح الخضراء ✔."
+                );
                 document.getElementById("rcpt-name").innerText = stdName;
                 document.getElementById("rcpt-id").innerText = studentIdVal;
                 document.getElementById("rcpt-course").innerText = String(extractedCourseName || "").toLowerCase().includes("praxis") ? "Praxis Programming" : extractedCourseName;
@@ -2281,7 +2358,9 @@ let pinCheck = null;
                 document.getElementById("rcpt-lecture").innerText = `${offDisplayType} #${extractedLecNum}`;
                 document.getElementById("rcpt-date").innerText = new Date().toLocaleDateString("en-US");
                 document.getElementById("rcpt-time").innerText = new Date().toLocaleTimeString("en-US");
-                document.getElementById("rcpt-status").innerText = "Saved Offline ⏳ (Pending Sync)";
+                const pinStEl = document.getElementById("rcpt-status");
+                pinStEl.innerText = "معلق أوفلاين ⏳ (مطلوب الرفع بالإنترنت)";
+                pinStEl.style.color = "#D97706";
                 document.getElementById("receipt-box").classList.remove("d-none");
             } catch (err) {
                 showResult(false, "Check-in Failed", friendlyError(err) || "Failed to verify PIN code.");

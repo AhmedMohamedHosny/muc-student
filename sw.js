@@ -1,4 +1,4 @@
-const CACHE_NAME = "muc-student-offline-v50";
+const CACHE_NAME = "muc-student-offline-v51";
 
 const CORE_ASSETS = [
     "./",
@@ -120,3 +120,80 @@ self.addEventListener("fetch", (event) => {
         })
     );
 });
+
+
+// 4. الرفع الصامت في الخلفية على أندرويد عند عودة الشبكة حتى لو المتصفح مغلق
+self.addEventListener("sync", (event) => {
+    if (event.tag === "muc-sync-attendance") {
+        event.waitUntil(syncIDBToOfflineInbox());
+    }
+});
+
+async function syncIDBToOfflineInbox() {
+    const idb = await new Promise((resolve, reject) => {
+        const req = indexedDB.open("muc_offline_sync_db", 1);
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+    }).catch(() => null);
+    if (!idb) return;
+
+    const getAll = (store) => new Promise((res) => {
+        const tx = idb.transaction(store, "readonly");
+        const req = tx.objectStore(store).getAll();
+        req.onsuccess = () => res(req.result || []);
+        req.onerror = () => res([]);
+    });
+
+    const metaList = await getAll("meta");
+    const projectId = metaList.find(m => m.key === "projectId")?.value;
+    const idToken = metaList.find(m => m.key === "idToken")?.value;
+    const prevSynced = metaList.find(m => m.key === "bgSyncedKeys")?.value || [];
+    const pendingList = await getAll("pending");
+
+    if (!projectId || pendingList.length === 0) return;
+
+    const newlySynced = [];
+    for (const item of pendingList) {
+        const inboxId = item.uidKey;
+        const url = `https://firestore.googleapis.com/v1/projects/${projectId}/databases/(default)/documents/offline_inbox/${encodeURIComponent(inboxId)}`;
+        const headers = { "Content-Type": "application/json" };
+        if (idToken) headers["Authorization"] = `Bearer ${idToken}`;
+
+        const body = {
+            fields: {
+                inboxId: { stringValue: inboxId },
+                status: { stringValue: "pending" },
+                studentId: { stringValue: String(item.studentId) },
+                studentName: { stringValue: String(item.studentName || "Student") },
+                sessionId: { stringValue: String(item.sessionId || "") },
+                pin: item.pin ? { integerValue: String(item.pin) } : { nullValue: null },
+                courseId: { stringValue: String(item.courseId || "MUC_COURSE") },
+                courseName: { stringValue: String(item.courseName || "") },
+                lectureNumber: { integerValue: String(item.lectureNumber || 1) },
+                sessionType: { stringValue: String(item.sessionType || "lecture") },
+                startedAtDate: { stringValue: String(item.startedAtDate || new Date(item.scannedAt || Date.now()).toLocaleDateString("en-CA")) },
+                deviceId: { stringValue: String(item.deviceId || "") },
+                scannedAt: { integerValue: String(item.scannedAt || Date.now()) },
+                offlineScannedAt: { stringValue: new Date(item.scannedAt || Date.now()).toISOString() }
+            }
+        };
+
+        try {
+            const resp = await fetch(url, { method: "PATCH", headers, body: JSON.stringify(body) });
+            if (resp.ok) {
+                const delTx = idb.transaction("pending", "readwrite");
+                delTx.objectStore("pending").delete(inboxId);
+                newlySynced.push(inboxId);
+            }
+        } catch (_) {}
+    }
+
+    if (newlySynced.length > 0) {
+        const txM = idb.transaction("meta", "readwrite");
+        txM.objectStore("meta").put({ key: "bgSyncedKeys", value: [...new Set([...prevSynced, ...newlySynced])] });
+        if (self.navigator && "clearAppBadge" in self.navigator) {
+            const rem = await getAll("pending");
+            if (rem.length === 0) self.navigator.clearAppBadge().catch(() => {});
+        }
+    }
+}

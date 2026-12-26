@@ -801,10 +801,98 @@ const isPraxis = String(courseId || "").toLowerCase().includes("praxis") || Stri
         doctorId: doctorId || ""
     };
 
-cleanedQueue.push(record);
+    // MUC_ZERO_LOSS_OFFLINE_V51
+    cleanedQueue.push(record);
     localStorage.setItem("muc_pending_records", JSON.stringify(cleanedQueue));
-markLectureAttendedLocally(cleanedStudentId, courseId, targetLec, sessionId);
+    markLectureAttendedLocally(cleanedStudentId, courseId, targetLec, sessionId);
+    updateOfflineBadge();
+
+    try {
+        await savePendingToIDB(record);
+        if ("serviceWorker" in navigator && "SyncManager" in window) {
+            const reg = await navigator.serviceWorker.ready;
+            await reg.sync.register("muc-sync-attendance").catch(() => {});
+        }
+    } catch (_) {}
+
     return record;
+}
+
+function openOfflineIDB() {
+    return new Promise((resolve, reject) => {
+        const req = indexedDB.open("muc_offline_sync_db", 1);
+        req.onupgradeneeded = (e) => {
+            const idb = e.target.result;
+            if (!idb.objectStoreNames.contains("pending")) {
+                idb.createObjectStore("pending", { keyPath: "uidKey" });
+            }
+            if (!idb.objectStoreNames.contains("meta")) {
+                idb.createObjectStore("meta", { keyPath: "key" });
+            }
+        };
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+    });
+}
+
+function makeInboxKey(item) {
+    return `${String(item.studentId || "").trim()}_${item.pin ? ("pin_" + String(item.pin).trim()) : String(item.sessionId || "").trim()}`;
+}
+
+async function savePendingToIDB(record) {
+    const idb = await openOfflineIDB();
+    const uidKey = makeInboxKey(record);
+    const tx = idb.transaction(["pending", "meta"], "readwrite");
+    tx.objectStore("pending").put({ ...record, uidKey });
+    tx.objectStore("meta").put({ key: "projectId", value: app.options.projectId });
+    return new Promise((res) => { tx.oncomplete = res; tx.onerror = res; });
+}
+
+async function deletePendingFromIDB(item) {
+    try {
+        const idb = await openOfflineIDB();
+        const uidKey = makeInboxKey(item);
+        const tx = idb.transaction("pending", "readwrite");
+        tx.objectStore("pending").delete(uidKey);
+    } catch (_) {}
+}
+
+export function updateOfflineBadge() {
+    try {
+        const n = getPendingCount();
+        if ("setAppBadge" in navigator) {
+            if (n > 0) navigator.setAppBadge(n).catch(() => {});
+            else if ("clearAppBadge" in navigator) navigator.clearAppBadge().catch(() => {});
+        }
+    } catch (_) {}
+}
+
+export async function reconcileIDBWithLocalQueue() {
+    try {
+        const q = JSON.parse(localStorage.getItem("muc_pending_records") || "[]");
+        if (!Array.isArray(q) || q.length === 0) {
+            updateOfflineBadge();
+            return 0;
+        }
+        const idb = await openOfflineIDB();
+        const syncedKeys = await new Promise((res) => {
+            const tx = idb.transaction("meta", "readonly");
+            const req = tx.objectStore("meta").get("bgSyncedKeys");
+            req.onsuccess = () => res(Array.isArray(req.result?.value) ? req.result.value : []);
+            req.onerror = () => res([]);
+        });
+        if (syncedKeys.length === 0) return 0;
+        const syncedSet = new Set(syncedKeys);
+        const remaining = q.filter(item => !syncedSet.has(makeInboxKey(item)));
+        if (remaining.length !== q.length) {
+            localStorage.setItem("muc_pending_records", JSON.stringify(remaining));
+            const txW = idb.transaction("meta", "readwrite");
+            txW.objectStore("meta").put({ key: "bgSyncedKeys", value: [] });
+            updateOfflineBadge();
+            return q.length - remaining.length;
+        }
+    } catch (_) {}
+    return 0;
 }
 
 let isSyncing = false;
@@ -824,16 +912,22 @@ function removeFromQueue(item) {
             return true;
         })
     ));
+    deletePendingFromIDB(item);
+    updateOfflineBadge();
 }
 
 export async function syncPendingAttendance() {
     if (!navigator.onLine) return -1;
     if (isSyncing) return 0;
 
+    await reconcileIDBWithLocalQueue();
     const queue = JSON.parse(localStorage.getItem("muc_pending_records") || "[]");
-    if (!Array.isArray(queue) || queue.length === 0) return 0;
+    if (!Array.isArray(queue) || queue.length === 0) {
+        updateOfflineBadge();
+        return 0;
+    }
 
-let uploaded = 0;
+    let uploaded = 0;
     const syncedReceipts = [];
     isSyncing = true;
 
@@ -841,6 +935,13 @@ let uploaded = 0;
         if (!auth.currentUser) {
             await withTimeout(signInAnonymously(auth), 5000);
         }
+        try {
+            const idb = await openOfflineIDB();
+            const idToken = await auth.currentUser.getIdToken();
+            const tx = idb.transaction("meta", "readwrite");
+            tx.objectStore("meta").put({ key: "idToken", value: idToken });
+            tx.objectStore("meta").put({ key: "projectId", value: app.options.projectId });
+        } catch (_) {}
 
 for (const item of queue) {
             try {
@@ -924,13 +1025,41 @@ for (const item of queue) {
                         } catch (_) {}
                     }
 
-                    // 🛑 إذا لم يرفع الدكتور جلسته بعد: نبقي السجل بأمان في تليفون الطالب بدون أي رسالة خطأ أو حذف
+                    // 📥 فك الارتباط: إذا لم يرفع الدكتور الجلسة بعد، نودع السجل فوراً في صندوق offline_inbox
                     if (!matchedSessionId || !sData) {
-                        if (Date.now() - (item.scannedAt || Date.now()) > 72 * 60 * 60 * 1000) {
-                            removeFromQueue(item);
-                        } else {
-                            console.log(`⏳ Waiting for instructor to upload session for PIN (${pinStr})...`);
-                        }
+                        const inboxId = makeInboxKey(item);
+                        await withTimeout(setDoc(doc(db, "offline_inbox", inboxId), {
+                            inboxId,
+                            status: "pending",
+                            studentId: item.studentId,
+                            studentName: studentRealName,
+                            sessionId: item.sessionId || "",
+                            pin: Number(pinStr),
+                            courseId: item.courseId || "MUC_COURSE",
+                            courseName: item.courseName || "Course",
+                            lectureNumber: Number(item.lectureNumber || 1),
+                            sessionType: item.sessionType || "lecture",
+                            startedAtDate: item.startedAtDate || new Date(item.scannedAt || Date.now()).toLocaleDateString("en-CA"),
+                            deviceId: item.deviceId || getLocalDeviceId(),
+                            scannedAt: item.scannedAt || Date.now(),
+                            offlineScannedAt: new Date(item.scannedAt || Date.now()).toISOString(),
+                            uploadedAt: serverTimestamp()
+                        }, { merge: true }), 4500);
+
+                        removeFromQueue(item);
+                        uploaded++;
+                        const nowInb = new Date();
+                        syncedReceipts.push({
+                            studentName: studentRealName,
+                            studentId: item.studentId,
+                            courseName: cleanCourseDisplayName(item.courseName || "Course"),
+                            lectureNumber: Number(item.lectureNumber || 1),
+                            sessionType: item.sessionType || "lecture",
+                            status: "Present",
+                            viaInbox: true,
+                            date: nowInb.toLocaleDateString("en-US"),
+                            time: nowInb.toLocaleTimeString("en-US", { hour: "2-digit", minute: "2-digit" })
+                        });
                         continue;
                     }
                 } else {
@@ -938,7 +1067,40 @@ for (const item of queue) {
                     matchedSessionId = item.sessionId;
                     const sessSnap = await withTimeout(getDoc(doc(db, "attendance_sessions", matchedSessionId)), 4500);
                     if (!sessSnap.exists()) {
-                        continue; // الدكتور لم يرفع المحاضرة بعد -> انتظر ولا تمسح السجل
+                        const inboxId = makeInboxKey(item);
+                        await withTimeout(setDoc(doc(db, "offline_inbox", inboxId), {
+                            inboxId,
+                            status: "pending",
+                            studentId: item.studentId,
+                            studentName: studentRealName,
+                            sessionId: matchedSessionId,
+                            pin: null,
+                            courseId: item.courseId || "MUC_COURSE",
+                            courseName: item.courseName || "Course",
+                            lectureNumber: Number(item.lectureNumber || 1),
+                            sessionType: item.sessionType || "lecture",
+                            startedAtDate: item.startedAtDate || new Date(item.scannedAt || Date.now()).toLocaleDateString("en-CA"),
+                            deviceId: item.deviceId || getLocalDeviceId(),
+                            scannedAt: item.scannedAt || Date.now(),
+                            offlineScannedAt: new Date(item.scannedAt || Date.now()).toISOString(),
+                            uploadedAt: serverTimestamp()
+                        }, { merge: true }), 4500);
+
+                        removeFromQueue(item);
+                        uploaded++;
+                        const nowInb = new Date();
+                        syncedReceipts.push({
+                            studentName: studentRealName,
+                            studentId: item.studentId,
+                            courseName: cleanCourseDisplayName(item.courseName || "Course"),
+                            lectureNumber: Number(item.lectureNumber || 1),
+                            sessionType: item.sessionType || "lecture",
+                            status: "Present",
+                            viaInbox: true,
+                            date: nowInb.toLocaleDateString("en-US"),
+                            time: nowInb.toLocaleTimeString("en-US", { hour: "2-digit", minute: "2-digit" })
+                        });
+                        continue;
                     }
                     sData = sessSnap.data() || {};
                     if (sData.status === "deleted") {
