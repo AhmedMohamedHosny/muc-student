@@ -595,8 +595,13 @@ if (!isEnrolled) {
         }
 
         // السماح فقط بالمتصفح الأساسي الأول للطالب (1/1) ورفض أي متصفح خفي أو متصفح ثانٍ
-        const primaryBoundList = boundDevicesList.slice(0, 1);
-        const isMyDev = primaryBoundList.some(d => d.deviceId === hwKey || d.deviceId === safeDeviceId || d.legacyDeviceId === safeDeviceId || d.legacyDeviceId === hwKey);
+                const primaryBoundList = boundDevicesList.slice(0, 1);
+        const myHwSigNow = getSessionHardwareSignature();
+        const legacyIdsArr = Array.isArray(lockData.legacyDeviceIds) ? lockData.legacyDeviceIds : (lockData.legacyDeviceId ? [lockData.legacyDeviceId] : []);
+        const isMyDev = primaryBoundList.some(d => d.deviceId === hwKey || d.deviceId === safeDeviceId || d.legacyDeviceId === safeDeviceId || d.legacyDeviceId === hwKey) ||
+            legacyIdsArr.includes(hwKey) ||
+            legacyIdsArr.includes(safeDeviceId) ||
+            (lockData.hwSig && lockData.hwSig === myHwSigNow);
 
         if (idLockSnap && idLockSnap.exists() && !isMyDev && primaryBoundList.length >= 1) {
             throw new Error("🚫 هذا الرقم الجامعي مربوط بالفعل بمتصفحك الأساسي! لا يمكن تسجيل الحضور من المتصفح الخفي أو من هاتف/متصفح آخر.");
@@ -1232,3 +1237,50 @@ export function subscribeToCourseAttendance(courseId, onChange) {
     });
     return () => { u1(); u2(); };
         }
+
+
+// ==========================================
+// خزنة الهوية الدائمة في IndexedDB (v52)
+// ==========================================
+function _openIdentityVaultDB() {
+    return new Promise((resolve, reject) => {
+        const req = indexedDB.open("muc_offline_sync_db", 1);
+        req.onupgradeneeded = (e) => {
+            const idb = e.target.result;
+            if (!idb.objectStoreNames.contains("pending")) idb.createObjectStore("pending", { keyPath: "uidKey" });
+            if (!idb.objectStoreNames.contains("meta")) idb.createObjectStore("meta", { keyPath: "key" });
+        };
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+    });
+}
+
+export async function saveIdentityToIDB(vaultObj) {
+    try {
+        const idb = await _openIdentityVaultDB();
+        const tx = idb.transaction("meta", "readwrite");
+        tx.objectStore("meta").put({ key: "identityVault", value: vaultObj });
+    } catch (_) {}
+}
+
+export async function loadIdentityFromIDB() {
+    try {
+        const idb = await _openIdentityVaultDB();
+        return await new Promise((res) => {
+            const tx = idb.transaction("meta", "readonly");
+            const req = tx.objectStore("meta").get("identityVault");
+            req.onsuccess = () => res(req.result?.value || null);
+            req.onerror = () => res(null);
+        });
+    } catch (_) {
+        return null;
+    }
+}
+
+export async function clearIdentityFromIDB() {
+    try {
+        const idb = await _openIdentityVaultDB();
+        const tx = idb.transaction("meta", "readwrite");
+        tx.objectStore("meta").delete("identityVault");
+    } catch (_) {}
+}

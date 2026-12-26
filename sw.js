@@ -1,4 +1,4 @@
-const CACHE_NAME = "muc-student-offline-v51";
+const CACHE_NAME = "muc-student-offline-v52";
 
 const CORE_ASSETS = [
     "./",
@@ -44,7 +44,7 @@ self.addEventListener("activate", (event) => {
             const keys = await caches.keys();
             await Promise.all(
                 keys.map((key) => {
-                    if (key !== CACHE_NAME) return caches.delete(key);
+                    if (key !== CACHE_NAME && key !== "muc_device_identity_vault_v1") return caches.delete(key);
                 })
             );
             await self.clients.claim();

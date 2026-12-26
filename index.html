@@ -585,7 +585,7 @@ background: #FDF2F3;
     </div>
     <!-- فحص بصمة الجهاز والاتصال المباشر بقاعدة البيانات -->
     <script type="module">
-import { recordStudentAttendance, queueOfflineAttendance, syncPendingAttendance, getPendingCount, checkPinLectureMatch, isValidPinChecksum, decodePinMetadata, verifyPinOnServerFast, getCoursePinIndex, ensureStudentAuth, verifyStudentSectionAndTA, doSectionGroupsMatch, reconcileIDBWithLocalQueue } from "./firebase.js";
+import { recordStudentAttendance, queueOfflineAttendance, syncPendingAttendance, getPendingCount, checkPinLectureMatch, isValidPinChecksum, decodePinMetadata, verifyPinOnServerFast, getCoursePinIndex, ensureStudentAuth, verifyStudentSectionAndTA, doSectionGroupsMatch, reconcileIDBWithLocalQueue, getSessionHardwareSignature, saveIdentityToIDB, loadIdentityFromIDB, clearIdentityFromIDB } from "./firebase.js"; // MUC_SESSION_PERSIST_V52
 async function safeOpenErrorsGuide() {
     try {
         const mod = await import("./errors-guide.js");
@@ -1040,9 +1040,11 @@ const welcomeBar = document.getElementById("student-welcome-bar");
             try {
                 localStorage.setItem("muc_bound_owner_id", ownerSid);
                 document.cookie = `muc_bound_owner_id=${encodeURIComponent(ownerSid)}; max-age=31536000; path=/; SameSite=Lax`;
+                const payload = { hwKey, ownerSid, ownerName, savedAt: Date.now() };
+                await saveIdentityToIDB(payload);
                 if ("caches" in window) {
                     const cache = await caches.open("muc_device_identity_vault_v1");
-                    await cache.put("/__muc_identity_lock", new Response(JSON.stringify({ hwKey, ownerSid, ownerName })));
+                    await cache.put("/__muc_identity_lock", new Response(JSON.stringify(payload)));
                 }
             } catch (_) {}
         }
@@ -1059,8 +1061,19 @@ const welcomeBar = document.getElementById("student-welcome-bar");
                             localStorage.setItem("muc_hw_bound_key", data.hwKey);
                             document.cookie = `muc_hw_bound_key=${encodeURIComponent(data.hwKey)}; max-age=31536000; path=/; SameSite=Lax`;
                         }
-                        return data;
+                        if (data && data.ownerSid) return data;
                     }
+                }
+            } catch (_) {}
+            try {
+                const idbData = await loadIdentityFromIDB();
+                if (idbData && idbData.ownerSid) {
+                    if (idbData.hwKey) {
+                        myHardwareKey = idbData.hwKey;
+                        localStorage.setItem("muc_hw_bound_key", idbData.hwKey);
+                        document.cookie = `muc_hw_bound_key=${encodeURIComponent(idbData.hwKey)}; max-age=31536000; path=/; SameSite=Lax`;
+                    }
+                    return idbData;
                 }
             } catch (_) {}
             const cookieOwner = (document.cookie.match(/(?:^|;\s*)muc_bound_owner_id=([^;]*)/) || [])[1];
@@ -1072,13 +1085,13 @@ const welcomeBar = document.getElementById("student-welcome-bar");
             try {
                 localStorage.removeItem("muc_bound_owner_id");
                 document.cookie = "muc_bound_owner_id=; max-age=0; path=/";
+                await clearIdentityFromIDB();
                 if ("caches" in window) {
                     await caches.delete("muc_device_identity_vault_v1");
                 }
             } catch (_) {}
         }
 
-        // حفظ واسترجاع الرقم الجامعي والاسم نهائياً من LocalStorage + Cookies لمدة 365 يوماً
         function saveStudentIdPermanently(sid, sname = "") {
             localStorage.setItem("muc_saved_student_id", sid);
             document.cookie = `muc_saved_student_id=${encodeURIComponent(sid)}; max-age=31536000; path=/; SameSite=Lax`;
@@ -1276,22 +1289,47 @@ const mapCache = JSON.parse(localStorage.getItem("muc_course_names_map") || "{}"
                     const lockExists = res.lockSnap.exists();
                     const lockData = lockExists ? (res.lockSnap.data() || {}) : {};
                     const activeDevicesArr = Array.isArray(lockData.devices) ? lockData.devices : [];
-                    const boundDevices = Array.isArray(lockData.deviceIds) 
-                        ? [...lockData.deviceIds] 
+                    const boundDevices = Array.isArray(lockData.deviceIds)
+                        ? [...lockData.deviceIds]
                         : (lockData.deviceId ? [lockData.deviceId] : []);
+                    const legacyBoundIds = Array.isArray(lockData.legacyDeviceIds)
+                        ? [...lockData.legacyDeviceIds]
+                        : (lockData.legacyDeviceId ? [lockData.legacyDeviceId] : []);
 
-                    // اعتماد الهاتف الأول الأساسي فقط (1/1) لمنع أي متصفح خفي أو متصفح ثانٍ من الدخول
                     const primaryBoundIds = boundDevices.slice(0, 1);
                     const primaryDevicesArr = activeDevicesArr.slice(0, 1);
+                    const myHwSig = getSessionHardwareSignature();
+                    const myScreenStr = `${screen.width}x${screen.height}`;
+                    const myScreenNorm = `${Math.min(screen.width, screen.height)}x${Math.max(screen.width, screen.height)}`;
 
-                    const isMyDeviceBound = lockExists && (
+                    const exactKeyMatch = lockExists && (
                         primaryBoundIds.includes(myHardwareKey) ||
                         primaryBoundIds.includes(deviceId) ||
+                        legacyBoundIds.includes(myHardwareKey) ||
+                        legacyBoundIds.includes(deviceId) ||
                         primaryDevicesArr.some(d => d.deviceId === myHardwareKey || d.deviceId === deviceId || d.legacyDeviceId === deviceId || d.legacyDeviceId === myHardwareKey)
                     );
 
-                    // 2. إذا قام المشرف بطرد الهاتف من لوحة التحكم -> يطرد فوراً
-                    if (!isFirstTimeSetup && (!lockExists || !isMyDeviceBound)) {
+                    const currentPhoneLabel = await getReadablePhoneName();
+                    const savedPhoneRaw = String(lockData.deviceName || (primaryDevicesArr[0]?.deviceName) || "").replace(/^\[هاتف \d+\]\s*/, "").trim();
+                    const savedScreen = String(lockData.screenInfo || (primaryDevicesArr[0]?.screenInfo) || "").trim();
+                    const sameModelAndScreen = Boolean(
+                        savedPhoneRaw && currentPhoneLabel &&
+                        savedPhoneRaw.split("—")[0].trim().toLowerCase() === currentPhoneLabel.split("—")[0].trim().toLowerCase() &&
+                        (!savedScreen || savedScreen === myScreenStr || savedScreen === myScreenNorm)
+                    );
+                    const isSamePhysicalDevice = lockExists && (
+                        (lockData.hwSig && lockData.hwSig === myHwSig) ||
+                        (!lockData.hwSig && sameModelAndScreen)
+                    );
+
+                    const lastActiveMs = Number(lockData.lastActiveAtMs || 0) ||
+                        (lockData.lockedAt?.seconds ? lockData.lockedAt.seconds * 1000 : new Date(lockData.lockedAtISO || 0).getTime()) || 0;
+                    const isStaleOrAbandonedLock = lockExists && lastActiveMs > 0 && (Date.now() - lastActiveMs > 10 * 24 * 60 * 60 * 1000);
+
+                    const isMyDeviceBound = exactKeyMatch || isSamePhysicalDevice;
+
+                    if (!isFirstTimeSetup && !lockExists) {
                         clearStudentLocalBinding(cleanId);
                         inputId.value = "";
                         welcomeBar.classList.add("d-none");
@@ -1306,8 +1344,22 @@ const mapCache = JSON.parse(localStorage.getItem("muc_course_names_map") || "{}"
                         return false;
                     }
 
-                    // 🛑 3. قفل الهاتف الواحد والمتصفح الواحد (1/1): يرفض فوراً أي دخول من المتصفح الخفي أو من متصفح/هاتف آخر!
-                    if (!isMyDeviceBound && primaryBoundIds.length >= 1) {
+                    if (!isFirstTimeSetup && lockExists && !isMyDeviceBound) {
+                        clearStudentLocalBinding(cleanId);
+                        inputId.value = "";
+                        welcomeBar.classList.add("d-none");
+                        scannerStep.classList.add("d-none");
+                        resultStep.classList.add("d-none");
+                        inputStep.classList.remove("d-none");
+                        await showCustomAlert(
+                            "تم إلغاء ربط هذا الهاتف",
+                            `🚫 الرقم الجامعي (${cleanId}) مربوط حالياً بهاتف آخر.\n\nيرجى التواصل مع المشرف أو تسجيل الدخول من هاتفك الأساسي.`,
+                            true
+                        );
+                        return false;
+                    }
+
+                    if (isFirstTimeSetup && lockExists && !isMyDeviceBound && !isStaleOrAbandonedLock && primaryBoundIds.length >= 1) {
                         inputId.value = "";
                         welcomeBar.classList.add("d-none");
                         scannerStep.classList.add("d-none");
@@ -1320,20 +1372,38 @@ const mapCache = JSON.parse(localStorage.getItem("muc_course_names_map") || "{}"
                         return false;
                     }
 
-                    // تأمين حفظ ملكية الهاتف للطالب الحالي
-                    if (!isFirstTimeSetup && isMyDeviceBound && (!res.ownerSnap || !res.ownerSnap.exists())) {
-                        setDoc(doc(res.db, "attendance_devices", `device_owner_${myHardwareKey}`), {
-                            deviceId: myHardwareKey,
-                            studentId: cleanId,
-                            studentName: stdName,
-                            department: stdData.department || "هندسة الحاسب",
-                            academicYear: String(stdData.academicYear || "2"),
-                            boundAt: res.serverTimestamp(),
-                            boundAtISO: new Date().toISOString()
-                        }, { merge: true }).catch(() => {});
+                    if (!isFirstTimeSetup && isMyDeviceBound) {
+                        const healPayload = { hwSig: myHwSig, lastActiveAtMs: Date.now() };
+                        if (!exactKeyMatch) {
+                            const healedObj = {
+                                deviceId: myHardwareKey,
+                                legacyDeviceId: deviceId,
+                                deviceName: currentPhoneLabel,
+                                screenInfo: myScreenStr,
+                                lockedAtISO: new Date().toISOString()
+                            };
+                            healPayload.devices = [healedObj];
+                            healPayload.deviceIds = [myHardwareKey];
+                            healPayload.deviceId = myHardwareKey;
+                            healPayload.legacyDeviceId = deviceId;
+                            healPayload.legacyDeviceIds = [deviceId];
+                            healPayload.deviceName = `[هاتف 1] ${currentPhoneLabel}`;
+                            healPayload.screenInfo = myScreenStr;
+                        }
+                        setDoc(doc(res.db, "attendance_devices", `id_lock_${cleanId}`), healPayload, { merge: true }).catch(() => {});
+                        if (!res.ownerSnap || !res.ownerSnap.exists()) {
+                            setDoc(doc(res.db, "attendance_devices", `device_owner_${myHardwareKey}`), {
+                                deviceId: myHardwareKey,
+                                studentId: cleanId,
+                                studentName: stdName,
+                                department: stdData.department || "هندسة الحاسب",
+                                academicYear: String(stdData.academicYear || "2"),
+                                boundAt: res.serverTimestamp(),
+                                boundAtISO: new Date().toISOString()
+                            }, { merge: true }).catch(() => {});
+                        }
                     }
 
-// 4. التسجيل والربط لأول مرة (1/1) مع تأكيد الحفظ الفعلي في السيرفر قبل الدخول
                     if (isFirstTimeSetup) {
                         const phoneName = await getReadablePhoneName();
                         const isConfirmed = await askAnimatedIdConfirmation(cleanId, stdName);
@@ -1371,6 +1441,8 @@ const mapCache = JSON.parse(localStorage.getItem("muc_course_names_map") || "{}"
                                     screenInfo: `${screen.width}x${screen.height}`,
                                     firstLockedAtISO: nowISO,
                                     secondLockedAtISO: "",
+                                    hwSig: getSessionHardwareSignature(),
+                                    lastActiveAtMs: Date.now(),
                                     lockedAt: res.serverTimestamp(),
                                     lockedAtISO: nowISO
                                 }, { merge: true });
@@ -1526,7 +1598,17 @@ async function isIncognitoMode() {
                 return;
             }
 
-            const initialSavedId = getSavedStudentId();
+                        if (navigator.storage && typeof navigator.storage.persist === "function") {
+                navigator.storage.persist().catch(() => {});
+            }
+            let initialSavedId = getSavedStudentId();
+            if (!initialSavedId || initialSavedId.length < 7) {
+                const vaultRecovery = await loadIdentityFromVault();
+                if (vaultRecovery?.ownerSid && String(vaultRecovery.ownerSid).trim().length >= 7) {
+                    initialSavedId = String(vaultRecovery.ownerSid).trim();
+                    saveStudentIdPermanently(initialSavedId, vaultRecovery.ownerName || "");
+                }
+            }
             if (initialSavedId && initialSavedId.length >= 7) {
                 activateStudentProfile(initialSavedId, false);
             } else {
