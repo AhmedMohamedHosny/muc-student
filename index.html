@@ -452,6 +452,7 @@ background: #FDF2F3;
 
         <!-- 3. شاشة أزرار مسح الـ QR وإدخال الـ PIN (تظهر فوراً بعد معرفة الطالب) -->
         <div id="scanner-step" class="d-none">
+            <div style="font-size:0.78rem; color:#0F172A; background:#F0FDF4; border:1px solid #BBF7D0; border-radius:8px; padding:6px 10px; margin-bottom:10px; font-weight:700;" dir="rtl"><i class="fa-solid fa-location-dot" style="color:#16A34A;"></i> التحقق الجغرافي (GPS) لحرم جامعة مايو مفعّل للجلسات الأونلاين</div>
             <button type="button" id="btn-trigger-cam" class="btn btn-scan">
                 <i class="fa-solid fa-camera" style="font-size: 1.3rem;"></i> 
                 <span>Scan Projector QR Code</span>
@@ -997,6 +998,16 @@ function isServerUpgradeOrQuotaError(err) {
                 return getPoliteMaintenanceMessage();
             }
             const m = String(err?.message || err || "");
+            if (m.startsWith("GEO_OUTSIDE:")) {
+                const distText = m.slice("GEO_OUTSIDE:".length) || "";
+                return `📍 أنت خارج حرم جامعة مايو بمسافة (${distText})!\nلا يمكن تسجيل الحضور إلا من داخل الحرم الجامعي (نطاق 450 متر).\n\nYou are outside May University campus (${distText} away). Attendance is only allowed on campus.`;
+            }
+            if (m === "GEO_DENIED") {
+                return "📍 تم رفض إذن الموقع الجغرافي (GPS)!\nيجب السماح للمتصفح بالوصول لموقعك الجغرافي من إعدادات المتصفح للتأكد من وجودك داخل جامعة مايو.\n\nLocation permission denied. Please allow GPS access to check in.";
+            }
+            if (m === "GEO_UNAVAILABLE") {
+                return "📍 تعذر تحديد موقعك الجغرافي (GPS)!\nتأكد من تفعيل خدمة الموقع (Location) على هاتفك وحاول مرة أخرى.\n\nUnable to determine GPS position. Please enable Location services and try again.";
+            }
             if (m.startsWith("WRONG_SECTION:")) {
                 const parts = m.split(":");
                 const stdName = parts[1] || "الطالب";

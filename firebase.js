@@ -558,6 +558,9 @@ if (!isEnrolled) {
         // فحص صارم للسكشن والمعيد: منع طالب سكشن 1 من التسجيل في سكشن 3
         verifyStudentSectionAndTA(studentData, sessionData);
 
+        // فحص النطاق الجغرافي لحرم جامعة مايو (450م) ما لم يوقفه الدكتور
+        const geoCheckResult = await verifyCampusGeofence(studentData, sessionData, isAllowedOfflineSession);
+
         if (deviceDoc && deviceDoc.exists()) {
             const devData = deviceDoc.data();
             if (devData.studentId && devData.studentId !== cleanedStudentId) {
@@ -627,7 +630,10 @@ const writePromises = [
                 deviceId: hwKey,
                 status: status,
                 recordedAt: serverTimestamp(),
-                method: clientToken === "PIN_VERIFIED" ? "PIN_CODE" : "QR_SCAN"
+                method: clientToken === "PIN_VERIFIED" ? "PIN_CODE" : "QR_SCAN",
+                distanceMeters: geoCheckResult ? geoCheckResult.distanceMeters : null,
+                geoAccuracy: geoCheckResult && geoCheckResult.accuracy != null ? geoCheckResult.accuracy : null,
+                geoSuspicious: Boolean(geoCheckResult && geoCheckResult.geoSuspicious)
             }, { merge: true })
         ];
 
@@ -1284,3 +1290,76 @@ export async function clearIdentityFromIDB() {
         tx.objectStore("meta").delete("identityVault");
     } catch (_) {}
 }
+
+
+// === MUC_CAMPUS_GEOFENCE_V53: التحقق الجغرافي من حرم جامعة مايو (450م) ===
+const MUC_CAMPUS_LAT = 29.84374;
+const MUC_CAMPUS_LNG = 31.3613829;
+const MUC_CAMPUS_RADIUS_M = 450;
+
+function haversineMeters(lat1, lon1, lat2, lon2) {
+    const R = 6371000;
+    const toRad = (d) => (d * Math.PI) / 180;
+    const dLat = toRad(lat2 - lat1);
+    const dLon = toRad(lon2 - lon1);
+    const a = Math.sin(dLat / 2) ** 2 + Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLon / 2) ** 2;
+    return 2 * R * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+}
+
+function requestStudentGeoStrict() {
+    return new Promise((resolve) => {
+        if (!("geolocation" in navigator)) {
+            return resolve({ ok: false, code: "UNSUPPORTED" });
+        }
+        let done = false;
+        const timer = setTimeout(() => {
+            if (!done) { done = true; resolve({ ok: false, code: "TIMEOUT" }); }
+        }, 8000);
+
+        navigator.geolocation.getCurrentPosition(
+            (pos) => {
+                if (done) return;
+                done = true;
+                clearTimeout(timer);
+                resolve({
+                    ok: true,
+                    lat: pos.coords.latitude,
+                    lng: pos.coords.longitude,
+                    accuracy: Math.round(pos.coords.accuracy || 0)
+                });
+            },
+            (err) => {
+                if (done) return;
+                done = true;
+                clearTimeout(timer);
+                resolve({ ok: false, code: err && err.code === 1 ? "DENIED" : "UNAVAILABLE" });
+            },
+            { enableHighAccuracy: true, timeout: 7500, maximumAge: 15000 }
+        );
+    });
+}
+
+async function verifyCampusGeofence(studentData, sessionData, isAllowedOfflineSession) {
+    // يُتخطى إذا أوقف الدكتور التحقق الجغرافي، أو كانت الجلسة أوفلاين، أو الطالب مستثنى (geoExempt: true)
+    if (isAllowedOfflineSession) return { checked: false, distanceMeters: null };
+    if (sessionData && sessionData.geoEnforced === false) return { checked: false, distanceMeters: null };
+    if (studentData && studentData.geoExempt === true) return { checked: false, distanceMeters: null, exempt: true };
+
+    const geo = await requestStudentGeoStrict();
+    if (!geo.ok) {
+        if (geo.code === "DENIED") throw new Error("GEO_DENIED");
+        throw new Error("GEO_UNAVAILABLE");
+    }
+
+    const distanceMeters = Math.round(haversineMeters(geo.lat, geo.lng, MUC_CAMPUS_LAT, MUC_CAMPUS_LNG));
+    const accAllowance = Math.min(Number(geo.accuracy) || 0, 150);
+
+    if (distanceMeters - accAllowance > MUC_CAMPUS_RADIUS_M) {
+        const distText = distanceMeters >= 1000 ? `${(distanceMeters / 1000).toFixed(2)} كم` : `${distanceMeters} متر`;
+        throw new Error(`GEO_OUTSIDE:${distText}`);
+    }
+
+    const geoSuspicious = typeof geo.accuracy === "number" && geo.accuracy > 0 && geo.accuracy <= 1.2;
+    return { checked: true, distanceMeters, accuracy: geo.accuracy, geoSuspicious };
+}
+
